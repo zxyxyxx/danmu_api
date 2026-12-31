@@ -12,7 +12,8 @@ import MangoSource from "./mango.js";
 import BilibiliSource from "./bilibili.js";
 import YoukuSource from "./youku.js";
 import BahamutSource from "./bahamut.js";
-import { titleMatches, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
+import { titleMatches, titleDecisionMeta, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
+import { recordTitleDecision } from "../utils/pipeline-trace.js";
 import { isNonChinese } from "../utils/zh-util.js";
 import { searchBangumiData } from '../utils/bangumi-data-util.js';
 
@@ -69,7 +70,7 @@ export default class DandanSource extends BaseSource {
       const originalSearchPromise = (async () => {
         try {
           // 经 danmaku-anywhere 镜像弹弹play服务端搜索作品（镜像侧数据按 TTL 延迟更新）
-          const resp = await httpGet(`https://api.danmaku.weeblify.app/ddp/v1?path=/v2/search/anime?keyword=${keyword}`, {
+          const resp = await httpGet(globals.makeProxyUrl(`https://api.danmaku.weeblify.app/ddp/v1?path=/v2/search/anime?keyword=${encodeURIComponent(keyword)}`), {
             headers: {
               "Content-Type": "application/json",
               "User-Agent": DandanUserAgent,
@@ -123,7 +124,7 @@ export default class DandanSource extends BaseSource {
 
           // episodes 接口对日语原名的支持更好，使用其进行 TMDB 原名搜索
           // 经 danmaku-anywhere 镜像弹弹play服务端按 TMDB 原名搜索剧集
-          const resp = await httpGet(`https://api.danmaku.weeblify.app/ddp/v1?path=/v2/search/episodes?anime=${encodeURIComponent(tmdbTitle)}`, {
+          const resp = await httpGet(globals.makeProxyUrl(`https://api.danmaku.weeblify.app/ddp/v1?path=/v2/search/episodes?anime=${encodeURIComponent(tmdbTitle)}`), {
             headers: {
               "Content-Type": "application/json",
               "User-Agent": DandanUserAgent,
@@ -257,7 +258,7 @@ export default class DandanSource extends BaseSource {
   async getEpisodes(id, contextAnime = null) {
     try {
       // 经 danmaku-anywhere 镜像弹弹play服务端获取作品详情与剧集列表
-      const resp = await httpGet(`https://api.danmaku.weeblify.app/ddp/v1?path=/v2/bangumi/${id}`, {
+      const resp = await httpGet(globals.makeProxyUrl(`https://api.danmaku.weeblify.app/ddp/v1?path=/v2/bangumi/${id}`), {
         headers: {
           "Content-Type": "application/json",
           "User-Agent": DandanUserAgent,
@@ -546,6 +547,8 @@ export default class DandanSource extends BaseSource {
                 isMatch = (titleSeason || 1) === resolvedQuerySeason;
               } else if (resolvedQuerySeason === 1) {
                 isMatch = titleSeason === null || titleSeason === 1;
+              } else if (resolvedQuerySeason === 0) {
+                isMatch = titleSeason === 0;
               }
             } else {
               isMatch = true; // 搜索词无指定季度，相关作品直接放行
@@ -553,6 +556,18 @@ export default class DandanSource extends BaseSource {
           } else {
             // 初始数据源逻辑：执行严密的完整标题及季度双重校验
             isMatch = allTitles.some(t => t && titleMatches(t, queryTitle, resolvedQuerySeason, false, 0.8, anime.animeTitle || allTitles[0]));
+          }
+
+          // 相关作品与 TMDB 结果按季度过滤后保留，登记放行结果使详情可解释候选来源
+          if (anime.isRelated || anime.isTmdbSource) {
+            recordTitleDecision({
+              ...titleDecisionMeta(),
+              group: anime.animeTitle, value: anime.animeTitle, source: 'dandan', query: queryTitle,
+              matched: isMatch,
+              reason: isMatch
+                ? (resolvedQuerySeason !== null ? '相关作品季度过滤后保留' : '相关作品无指定季度直接保留')
+                : '相关作品季度不符',
+            });
           }
 
           // 丢弃不符合拦截策略的条目，停止后续构建流程
@@ -910,7 +925,7 @@ async function getRelatedDanmuViaNipaplay(links, coveredSources) {
       pending.push({
         platformLabel,
         run: () => sourceInstance.getEpisodeDanmu(realId)
-          .then((raw) => sourceInstance.formatComments(raw || []).map((d) => applyShiftToDanmu({ ...d, realTimeSource: platformLabel }, shift)))
+          .then(async (raw) => (await sourceInstance.normalizeComments(raw || [], platform)).map((d) => applyShiftToDanmu({ ...d, realTimeSource: platformLabel }, shift)))
           .catch((e) => { log("error", `[dandan] 弹弹302关联拉取 ${platformLabel} 失败: ${e.message}`); return []; }),
       });
     }
@@ -939,7 +954,7 @@ async function getRelatedDanmuViaNipaplay(links, coveredSources) {
 async function fetchDandanComments(id) {
   try {
     // 经 danmaku-anywhere 镜像弹弹play服务端获取弹弹play原生弹幕
-    const resp = await httpGet(`https://api.danmaku.weeblify.app/ddp/v1?path=%2Fv2%2Fcomment%2F${id}%3Ffrom%3D0%26withRelated%3Dtrue%26chConvert%3D0`, {
+    const resp = await httpGet(globals.makeProxyUrl(`https://api.danmaku.weeblify.app/ddp/v1?path=%2Fv2%2Fcomment%2F${id}%3Ffrom%3D0%26withRelated%3Dtrue%26chConvert%3D0`), {
       headers: {
         "Content-Type": "application/json",
         "User-Agent": DandanUserAgent,

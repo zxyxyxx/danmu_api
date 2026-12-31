@@ -4,7 +4,7 @@ import { pipeline } from 'stream/promises';
 import fetch from 'node-fetch';
 import { globals } from '../configs/globals.js';
 import { log } from './log-util.js';
-import { titleMatches, stripNonTitleChars, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from './common-util.js';
+import { prepareTitleQuery, titleMatchesPrepared, stripNonTitleChars, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, LANGUAGE_VERSION_REGEX } from './common-util.js';
 import { simplized } from './zh-util.js';
 
 // =====================
@@ -12,12 +12,16 @@ import { simplized } from './zh-util.js';
 // =====================
 
 let memoryCache = null;
+let memoryCacheGeneration = 0;
 let memoryCacheTime = 0;
 let isDownloading = false;
 let downloadLockTime = 0;
 let memoryFootprintMB = '0.00';
 let hasLoggedCacheWarning = false;
 let charInvertedIndex = new Map();
+let bigramInvertedIndex = new Map();
+let normTitlesCache = [];
+let normTitleLookup = new Map();
 let currentBackgroundDownload = null; // 在途后台下载 Promise：由 initBangumiData 在发起非阻塞刷新时写入，供边缘层 ctx.waitUntil 延长 Serverless 生命周期
 
 let activeDataSource = 'custom'; // 当前生效的数据源标识 ('custom' | 'official')
@@ -33,6 +37,10 @@ const DOWNLOAD_TIMEOUT_MS = 20000;
 // 清单不一致说明缓存未按当前规则裁剪，缺少当前规则保留的字段，需重新下载原始数据后重新裁剪。
 export const PRUNED_ITEM_FIELDS = ['title', 'type', 'sites', 'begin', 'end', 'titleTranslate', '_flatText'];
 const queryCache = new Map();
+
+export function getBangumiDataGeneration() {
+    return memoryCacheGeneration;
+}
 
 // CDN 节点配置：自定义优先，官方备用
 const CDN_SOURCES = {
@@ -50,23 +58,40 @@ const CUSTOM_PACKAGE = '@wan0ge/bangumi-data';
 const OFFICIAL_PACKAGE = 'bangumi-data';
 
 // 预编译全局正则表达式
-const VALID_DUB_REGEX = /(?:普通[话話]|[国國][语語]|中文配音|中配|中文|[粤粵][语語]配音|[粤粵]配|[粤粵][语語]|[台臺]配|[台臺][语語]|港配|港[语語]|字幕|助[听聽]|日[语語]|日配|原版|原[声聲])(?:版)?/;
 const SUFFIX_CLEAN_REGEX = /(?:\s+|^)(?:第?\s*(?:\d+|[一二三四五六七八九十]+)\s*[季期部]|season\s*\d+|s\d+|part\s*\d+|act\s*\d+|phase\s*\d+|the\s+final\s+season|(?:movie|film|ova|oad|sp|剧场版|劇場版|续[篇集]|外传)(?![a-z]))|[:：~～]|\s+.*?篇|(?<=\s|^)\d+$/gi;
 const WHITESPACE_REGEX = /\s+/g;
 const COMMA_SPLIT_REGEX = /[,，]/;
 const COLON_SPLIT_REGEX = /[:：]/;
 
 /**
- * 构建内存级倒排特征索引字典
- * 提取每个条目的指纹字符，映射至该字符关联的条目数组序号中
+ * 构建内存级倒排特征索引字典与预归一化标题缓存
+ * 提取每个条目的指纹字符与二元组，映射至该条目关联的数组序号中
  * @param {Array<Object>} items - 已精简的条目数组
  */
 function buildInvertedIndex(items) {
     const newCharIndex = new Map();
+    const newBigramIndex = new Map();
+    const newNormTitles = new Array(items.length);
+    const newNormTitleLookup = new Map();
     const len = items.length;
 
     for (let i = 0; i < len; i++) {
-        const flatText = items[i]._flatText;
+        const item = items[i];
+        const rawTitles = [item.title];
+        if (item.titleTranslate) {
+            for (const lang in item.titleTranslate) {
+                const transArr = item.titleTranslate[lang];
+                for (let j = 0; j < transArr.length; j++) rawTitles.push(transArr[j]);
+            }
+        }
+        const normTitles = rawTitles.map((t, j) => {
+            const norm = normalizeTitleForMatch(t).toLowerCase();
+            newNormTitleLookup.set(rawTitles[j], norm);
+            return norm;
+        });
+        newNormTitles[i] = normTitles;
+
+        const flatText = item._flatText;
         if (!flatText) continue;
 
         const uniqueChars = new Set(flatText);
@@ -80,9 +105,26 @@ function buildInvertedIndex(items) {
             }
             idArray.push(i);
         }
+
+        const chars = Array.from(flatText);
+        const uniqueBigrams = new Set();
+        for (let j = 0; j + 1 < chars.length; j++) {
+            uniqueBigrams.add(chars[j] + chars[j + 1]);
+        }
+        for (const bigram of uniqueBigrams) {
+            let idArray = newBigramIndex.get(bigram);
+            if (!idArray) {
+                idArray = [];
+                newBigramIndex.set(bigram, idArray);
+            }
+            idArray.push(i);
+        }
     }
 
     charInvertedIndex = newCharIndex;
+    bigramInvertedIndex = newBigramIndex;
+    normTitlesCache = newNormTitles;
+    normTitleLookup = newNormTitleLookup;
 }
 
 /**
@@ -299,6 +341,7 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
             const startTime = Date.now(); 
 
             memoryCache = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
+            memoryCacheGeneration++;
 
             // 兼容既有缓存：特征指纹缺失时就地重建，供本次检索使用。
             // 缓存登记的字段清单与当前不一致时说明其未按当前规则裁剪，保留现有数据服务本次请求并在后台串行下载重新裁剪，不阻塞当前操作。
@@ -332,6 +375,7 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
         } catch (e) {
             log("error", "[system] [Bangumi-Data] 磁盘缓存解析失败，准备重新下载", e.message);
             memoryCache = null; 
+            memoryCacheGeneration++;
         }
     }
 
@@ -519,6 +563,7 @@ async function downloadAndCache(cachePath) {
 
         // 数据处理流
         memoryCache = winner.resultData;
+        memoryCacheGeneration++;
         parseTimeMs = winner.pruneCost;
 		buildInvertedIndex(memoryCache.items);
         queryCache.clear();
@@ -538,6 +583,10 @@ async function downloadAndCache(cachePath) {
     }
 }
 
+function getQueryCacheKey(keyword) {
+    return `${memoryCacheGeneration}:${globals.strictTitleMatch ? 1 : 0}:${globals.titleNoiseFilter || ''}:${keyword}`;
+}
+
 /**
  * 在 Bangumi Data 中搜索匹配的动漫条目
  * 采用倒排索引结合特征词清洗逻辑进行初筛，随后执行精准匹配
@@ -550,17 +599,16 @@ export async function searchBangumiData(keyword, siteKeys) {
     await ensureBangumiDataReady();
     if (!memoryCache || !memoryCache.items) return [];
 
-    let searchPromise = queryCache.get(keyword);
+    let searchPromise = queryCache.get(getQueryCacheKey(keyword));
 
     if (!searchPromise) {
         searchPromise = (async () => {
             const matched = [];
 
-            const searchTerms = [keyword];
-
             // 提取核心检索词：基于底层指纹的简体单向收束特性，仅提取简体核心词用于极速初筛
             const unifiedKeyword = simplized(keyword);
-            const coreKws = [unifiedKeyword].map(kw => {
+            const cleanedKeyword = globals.titleNoiseFilter ? unifiedKeyword.replace(globals.titleNoiseFilter, '').trim() : unifiedKeyword;
+            const coreKws = [cleanedKeyword, unifiedKeyword].map(kw => {
                 let core = kw.replace(SUFFIX_CLEAN_REGEX, '');
                 core = stripNonTitleChars(core).toLowerCase();
                 // 当规范化后字符过短时，降级使用仅规范化的原始词作为初筛条件
@@ -569,13 +617,51 @@ export async function searchBangumiData(keyword, siteKeys) {
 
             let candidateIndices = null; 
 
-            // 倒排索引初筛逻辑
+            // 倒排索引初筛逻辑：优先用二元组收窄候选，缺失或交集为空时回退单字路径
             if (typeof charInvertedIndex !== 'undefined' && charInvertedIndex.size > 0 && coreKws.length > 0) {
                 const globalCandidates = new Set(); 
 
                 for (const kw of coreKws) {
+                    const gramChars = Array.from(kw.replace(WHITESPACE_REGEX, ''));
+                    let localCandidates = null;
+
+                    // 纯英数核心词禁用相似度匹配，二元组交集即为安全收窄；
+                    // 含中文/混合词仍需保留单字交集，避免相似度匹配漏召回
+                    if (gramChars.length >= 2 && /^[a-zA-Z0-9]+$/.test(kw) && bigramInvertedIndex.size > 0) {
+                        const bigrams = Array.from(new Set(
+                            gramChars.slice(0, -1).map((c, i) => c + gramChars[i + 1])
+                        ));
+                        bigrams.sort((a, b) => {
+                            const lenA = bigramInvertedIndex.get(a)?.length || 0;
+                            const lenB = bigramInvertedIndex.get(b)?.length || 0;
+                            return lenA - lenB;
+                        });
+
+                        const rarestGramArr = bigramInvertedIndex.get(bigrams[0]);
+                        if (rarestGramArr && rarestGramArr.length > 0) {
+                            localCandidates = new Set(rarestGramArr);
+                            for (let i = 1; i < bigrams.length; i++) {
+                                const nextGramArr = bigramInvertedIndex.get(bigrams[i]);
+                                if (!nextGramArr) {
+                                    localCandidates.clear(); break;
+                                }
+                                const nextGramSet = new Set(nextGramArr);
+                                for (const idx of localCandidates) {
+                                    if (!nextGramSet.has(idx)) localCandidates.delete(idx);
+                                }
+                                if (localCandidates.size === 0) break;
+                            }
+                            if (localCandidates.size === 0) localCandidates = null;
+                        }
+                    }
+
+                    if (localCandidates) {
+                        for (const idx of localCandidates) globalCandidates.add(idx);
+                        continue;
+                    }
+
                     // 剔除空格后，获取当前搜索词的所有去重单字
-                    const chars = Array.from(new Set(kw.replace(WHITESPACE_REGEX, '')));
+                    const chars = Array.from(new Set(gramChars));
                     if (chars.length === 0) continue;
 
                     // 按字在库中出现的频率从小到大排序，优先处理包含条目最少的字以减少运算量
@@ -592,7 +678,7 @@ export async function searchBangumiData(keyword, siteKeys) {
                     }
 
                     // 初始化当前词的候选池
-                    let localCandidates = new Set(rarestCharArr);
+                    localCandidates = new Set(rarestCharArr);
 
                     // 依次与后续字的集合求交集
                     for (let i = 1; i < chars.length; i++) {
@@ -624,33 +710,29 @@ export async function searchBangumiData(keyword, siteKeys) {
             }
 
             const items = memoryCache.items;
-            const termsLen = searchTerms.length;
+            const prepared = prepareTitleQuery(keyword);
+            const usePreNorm = !globals.titleNoiseFilter;
+            const normTitles = normTitlesCache;
 
             // 核心匹配逻辑：校验候选项的主标题及所有多语言翻译版本
             for (let i = 0; i < candidateIndices.length; i++) {
-                const item = items[candidateIndices[i]];
-
-                let isMatch = false;
-                for (let k = 0; k < termsLen; k++) {
-                    const kw = searchTerms[k];
-
-                    if (titleMatches(item.title, kw)) {
-                        isMatch = true; break;
-                    }
-
-                    if (item.titleTranslate) {
+                const itemIdx = candidateIndices[i];
+                const item = items[itemIdx];
+                const itemNormTitles = usePreNorm ? normTitles[itemIdx] : null;
+                const isMatch = titleMatchesPrepared(item.title, prepared, null, itemNormTitles?.[0])
+                    || (() => {
+                        if (!item.titleTranslate) return false;
+                        let pos = 1;
                         for (const lang in item.titleTranslate) {
                             const transArr = item.titleTranslate[lang];
-                            for (let j = 0; j < transArr.length; j++) {
-                                if (transArr[j] && titleMatches(transArr[j], kw)) {
-                                    isMatch = true; break;
+                            for (let j = 0; j < transArr.length; j++, pos++) {
+                                if (transArr[j] && titleMatchesPrepared(transArr[j], prepared, null, itemNormTitles?.[pos])) {
+                                    return true;
                                 }
                             }
-                            if (isMatch) break;
                         }
-                    }
-                    if (isMatch) break;
-                }
+                        return false;
+                    })();
 
                 // 装载匹配结果及其全量标题上下文
                 if (isMatch) {
@@ -674,7 +756,7 @@ export async function searchBangumiData(keyword, siteKeys) {
             const firstKey = queryCache.keys().next().value;
             queryCache.delete(firstKey);
         }
-        queryCache.set(keyword, searchPromise);
+        queryCache.set(getQueryCacheKey(keyword), searchPromise);
     }
 
     const matchedItems = await searchPromise;
@@ -704,16 +786,20 @@ export async function searchBangumiData(keyword, siteKeys) {
             else if (querySeason === 1) {
                 return itemSeason === null || itemSeason === 1;
             }
+            // Season 00 仅接受明确标记为特别篇/OVA 的条目。
+            else if (querySeason === 0) {
+                return itemSeason === 0;
+            }
             return true;
         });
 
-        // 仅当过滤后结果不为空时应用，防止由于解析缺失导致结果被误杀清空
-        if (tempFiltered.length > 0) {
+        // S00 必须保持严格过滤；其他季度仍在过滤为空时回退，防止解析缺失导致结果被误杀清空。
+        if ((querySeason === 0 && tempFiltered.length === 0) || tempFiltered.length > 0) {
             finalItems = tempFiltered;
         }
     }
 
-    const validDubRegex = VALID_DUB_REGEX;
+    const validDubRegex = LANGUAGE_VERSION_REGEX;
     const results = [];
 
     // 特定站点分发与区域版本/配音版本构建
@@ -791,10 +877,14 @@ export async function searchBangumiData(keyword, siteKeys) {
 
 // 对搜索结果精确匹配优先排序并按源去重，同源多条目保留标题精确命中检索词的一条、其余标题并入别名；tmdb 不分季且按标题消费，不参与去重
 export function dedupeBangumiSearchResults(results, keyword) {
-    const exactKeyword = normalizeTitleForMatch(keyword);
+    const exactKeyword = normalizeTitleForMatch(keyword).toLowerCase();
+    const exactFlags = new Map();
+    for (const r of results) {
+        exactFlags.set(r, r.titles.some(t => t && (normTitleLookup.get(t) ?? normalizeTitleForMatch(t).toLowerCase()) === exactKeyword));
+    }
     results.sort((a, b) => {
-        const aExact = a.titles.some(t => t && normalizeTitleForMatch(t) === exactKeyword);
-        const bExact = b.titles.some(t => t && normalizeTitleForMatch(t) === exactKeyword);
+        const aExact = exactFlags.get(a);
+        const bExact = exactFlags.get(b);
         if (aExact && !bExact) return -1;
         if (!aExact && bExact) return 1;
         return 0;
@@ -831,9 +921,13 @@ export function clearBangumiDataCache(clearDisk = false) {
     if (memoryCache !== null) {
         const itemCount = memoryCache.items ? memoryCache.items.length : 0;
         memoryCache = null; // 切断引用，等待 GC 回收
+        memoryCacheGeneration++;
         memoryCacheTime = 0; // 重置寿命时钟
         queryCache.clear(); // 释放查询缓存
         charInvertedIndex.clear(); // 释放倒排索引内存
+        bigramInvertedIndex.clear();
+        normTitlesCache = [];
+        normTitleLookup = new Map();
         const totalMemMB = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
         log("info", `[system] [Bangumi-Data] 内存缓存已主动释放 (原条目数: ${itemCount}，释放: ${memoryFootprintMB} MB，当前项目总占用: ${totalMemMB} MB)`);
         memoryFootprintMB = '0.00'; // 重置探针

@@ -12,6 +12,13 @@ import path from 'node:path';
 import { Envs } from '../../configs/envs.js';
 import { Globals } from '../../configs/globals.js';
 
+// 从配置目录提取声明顺序，供文档一致性用例共用
+async function readEnvOrder() {
+  const source = await fs.readFile(new URL('../../configs/envs.js', import.meta.url), 'utf8');
+  const block = source.slice(source.indexOf('const envVarConfig = {'), source.indexOf('envVarConfig: envVarConfig'));
+  return [...block.matchAll(/^\s*'([A-Z_][A-Z0-9_]*)':\s*\{/gm)].map(match => match[1]);
+}
+
 test('TITLE_NOISE_FILTER 默认规则为合法正则，且文档默认值与其一致', async () => {
     const savedEnv = Envs.env;
     const savedSystemEnv = process.env.TITLE_NOISE_FILTER;
@@ -168,6 +175,23 @@ test('parseRawEnvText 行内 # 与非字符串输入', () => {
   for (const bad of [null, undefined, 42]) {
     assert.deepStrictEqual(Envs.parseRawEnvText(bad), {});
   }
+});
+
+test('parseRawEnvText 还原多行值的 JSON 转义并保持单行引号值原样', () => {
+  const multiline = 'line1\nline2';
+  const escaped = Envs.parseRawEnvText(`AI_MATCH_PROMPT=${JSON.stringify(multiline)}`);
+  assert.strictEqual(escaped.AI_MATCH_PROMPT, multiline, 'JSON 转义的换行在读回时还原');
+
+  // 写入端对含换行值统一 LF 后再 JSON 转义；CRLF 转义形态读回同样还原
+  assert.strictEqual(
+    Envs.parseRawEnvText('AI_MATCH_PROMPT="line1\\r\\nline2"').AI_MATCH_PROMPT,
+    'line1\r\nline2'
+  );
+
+  // 单行双引号值保持去引号原文（含转义引号形态），与上游 slice 语义一致
+  assert.strictEqual(Envs.parseRawEnvText('K="say \\"hi\\""').K, 'say \\"hi\\"');
+  assert.strictEqual(Envs.parseRawEnvText('K="123"').K, '123', 'JSON 数字串不还原为非字符串');
+  assert.strictEqual(Envs.parseRawEnvText('K="line1\\nline2 plus"').K, 'line1\nline2 plus');
 });
 
 test('Envs.get 类型转换、非法数字报错、默认值回退与记账', () => {
@@ -536,12 +560,28 @@ test('resolveEpisodeTitleFilter 未设置走默认、自定义覆盖、非法回
   }
 });
 
+test('resolveEpisodeTitleFilter 词表过滤综艺花絮“局”并保留剧情“局”标题', () => {
+  const saved = snapshotProcessEnv();
+  try {
+    initEnvs({});
+    const filter = Envs.resolveEpisodeTitleFilter();
+    for (const title of ['坦白局', '复盘局', '火锅局', '第6期解忧局:一碗酱油', '烧烤局', '饭局', '酒局', '熟人局', '盲问局']) {
+      assert.strictEqual(title.replace(filter, ''), '', `${title} 应命中过滤`);
+    }
+    for (const title of ['06:美人首(六) 假公主是剥皮恶鬼？婚礼直接变杀局', '大局已定', '局中局', '火星情报局', '邮局', '局长']) {
+      assert.strictEqual(title.replace(filter, ''), title, `${title} 应保留`);
+    }
+  } finally {
+    restoreProcessEnv(saved);
+  }
+});
+
 test('resolveTitleNoiseFilter 默认/覆盖/非法回退/显式空值禁用', () => {
   const saved = snapshotProcessEnv();
   try {
     initEnvs({});
     const byDefault = Envs.resolveTitleNoiseFilter();
-    const defaultPattern = String.raw`[（(\[［](?:臻彩|真彩|高清|标清|超清|国配|中配|日配|粤语|原声|台配|无修|未删减|完整版|日语版|国语版|英语版|中字|字幕|助听|原版)[\])）］]`;
+    const defaultPattern = String.raw`[（(\[［](?:臻彩|真彩|高清|标清|超清|无修|未删减|完整版|中字|字幕|助听|国配|中配|日配|粤配|港配|台配(?:版)?|台语|普通话|国语(?:版|配音)?|粤语(?:版|配音)?|日语(?:版|配音)|英语版|原声|原版)[\])）］]`;
     assert.strictEqual(byDefault.source, defaultPattern);
     assert.strictEqual(byDefault.flags, 'gi');
     // 未设置时 accessedEnvVars 记录内置默认规则（与返回的正则同源）
@@ -695,10 +735,8 @@ test('resolveIpBlacklist 精确/CIDR/斜杠正则/字面量转义', () => {
     assert.strictEqual(rules[3].value.flags, 'i');
     assert.strictEqual(rules[3].value.test('10.0.1.5'), true);
     assert.strictEqual(rules[3].value.test('110.0.1.5'), false);
-    assert.deepStrictEqual(
-      Envs.accessedEnvVars.get('IP_BLACKLIST'),
-      ['10.0.0.1', '2001:db8::/64', '1.2.3.4/99', '/^10\\.0\\./i']
-    );
+    // 配置预览只保留掩码，不暴露被屏蔽的地址段明细
+    assert.match(String(Envs.accessedEnvVars.get('IP_BLACKLIST')), /^\*+$/);
 
     initEnvs({ IP_BLACKLIST: '10.0.0.0/8;192.168.1.1\n\n1.2.3.4/24' });
     assert.deepStrictEqual(Envs.resolveIpBlacklist(), [
@@ -779,3 +817,63 @@ test('Globals.init 基于 Envs 生成配置并区分 RAW_ENV_KEYS 与非 RAW 变
 //    当前 load() 中所有 encrypt 键都是 string，故线上尚未触发；
 //    本文件因此只断言 string 掩码，不断言该错误返回值。
 // ---------------------------------------------------------------------------
+
+test('SSRF_CHECK_MODE 与 SSRF_ALLOW_CIDRS 解析、非法值兜底与告警', () => {
+  const savedEnv = Envs.env;
+  const savedMode = process.env.SSRF_CHECK_MODE;
+  const savedCidrs = process.env.SSRF_ALLOW_CIDRS;
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    delete process.env.SSRF_CHECK_MODE;
+    delete process.env.SSRF_ALLOW_CIDRS;
+
+    Envs.env = {};
+    assert.strictEqual(Envs.resolveSsrfCheckMode(), 'auto');
+    assert.deepStrictEqual(Envs.resolveSsrfAllowCidrs(), { rules: [], disableDefault: false });
+
+    Envs.env = { SSRF_CHECK_MODE: 'HOST-ONLY', SSRF_ALLOW_CIDRS: '100.64.0.0/10, bad/99; fc00::/18' };
+    assert.strictEqual(Envs.resolveSsrfCheckMode(), 'host-only');
+    assert.deepStrictEqual(Envs.resolveSsrfAllowCidrs(), {
+      rules: [
+        { ip: '100.64.0.0', prefix: 10, family: 4 },
+        { ip: 'fc00::', prefix: 18, family: 6 },
+      ],
+      disableDefault: false,
+    });
+    assert.ok(warnings.some(msg => msg.includes('Invalid SSRF_ALLOW_CIDRS entry: bad/99')));
+
+    Envs.env = { SSRF_CHECK_MODE: 'invalid-mode', SSRF_ALLOW_CIDRS: 'none' };
+    assert.strictEqual(Envs.resolveSsrfCheckMode(), 'auto');
+    assert.deepStrictEqual(Envs.resolveSsrfAllowCidrs(), { rules: [], disableDefault: true });
+  } finally {
+    console.warn = origWarn;
+    Envs.env = savedEnv;
+    if (savedMode === undefined) delete process.env.SSRF_CHECK_MODE;
+    else process.env.SSRF_CHECK_MODE = savedMode;
+    if (savedCidrs === undefined) delete process.env.SSRF_ALLOW_CIDRS;
+    else process.env.SSRF_ALLOW_CIDRS = savedCidrs;
+  }
+});
+
+test('README 环境变量表与配置目录的顺序一致', async () => {
+  const envOrder = await readEnvOrder();
+  assert.ok(envOrder.length > 0, '配置目录包含声明项');
+
+  const readme = await fs.readFile(new URL('../../../README.md', import.meta.url), 'utf8');
+  const tableOrder = [...readme.matchAll(/^\| ([A-Z_][A-Z0-9_]*)\s*\|/gm)].map(match => match[1]);
+
+  assert.deepStrictEqual(tableOrder, envOrder, 'README 环境变量表的顺序与配置目录一致');
+});
+
+test('.env.example 覆盖配置目录的全部变量且顺序一致', async () => {
+  const envOrder = await readEnvOrder();
+
+  const example = await fs.readFile(new URL('../../../config/.env.example', import.meta.url), 'utf8');
+  // 示例文件还包含运行时变量（端口、协议），只比较配置目录声明的键
+  const exampleKeys = [...example.matchAll(/^(?:#\s?)?([A-Z_][A-Z0-9_]*)=/gm)]
+    .map(match => match[1])
+    .filter(key => envOrder.includes(key));
+  assert.deepStrictEqual(exampleKeys, envOrder, '.env.example 的配置顺序与配置目录一致');
+});

@@ -9,7 +9,8 @@ import {
   isCommentCacheValid, getCommentCache, setCommentCache, findAnimeIdByCommentId, findTitleById,
   setPreferByAnimeId, getPreferAnimeId, hasLegacySeasonPreference, setPreferForTitle, storeAnimeIdsToMap,
   cleanupExpiredIPs, removeEarliestAnime, removeEpisodeByUrl, getEpisodeIdFloor,
-  canPersistCacheKey, mergeAddAnimeError, queryCacheKeys, cacheSnapshotValue, restoreQueryCache,
+  canPersistCacheKey, mergeAddAnimeError, queryCacheKeys, cacheSnapshotValue, restoreQueryCache, getExactMatchCache,
+  matchSearchCacheKey, setMatchSearchCache, removeRelatedSearchCaches, setSearchCache, createRecoveryMatchCache,
 } from '../../utils/cache-util.js';
 import { createTrace, getInterfaceDetail, replaceTraceRecords, getTraceRecords, clearTraceRecords } from '../../utils/pipeline-trace.js';
 
@@ -31,6 +32,147 @@ const makeAnime = (animeId, { source = 'tencent', links = [], title = `番剧${a
   animeTitle: title,
   source,
   links,
+});
+
+test('match 清理旧键缓存只按精确键读取，不扫描、过期回写或跨季复用', () => {
+  reset({ SEARCH_CACHE_MINUTES: '3' });
+  const key = '剧名 (2019) -_S1';
+  const anime = makeAnime(576);
+  const entry = { results: [anime], details: [anime], timestamp: Date.now() };
+  Globals.searchCache.set(key, entry);
+  Globals.searchCache.values = () => { throw new Error('不得扫描普通缓存'); };
+  Globals.favoriteCache.entries = () => { throw new Error('不得扫描收藏'); };
+  const details = new Map();
+  assert.deepStrictEqual(getExactMatchCache(key, details), { results: [anime], favorite: false });
+  assert.strictEqual(resolveAnimeByIdFromDetailStore(576, details), anime);
+  for (const other of ['剧名_S1', '剧名 (2019) -_S2', '剧名 (2020) -_S1']) assert.strictEqual(getExactMatchCache(other, details), null);
+  entry.timestamp = 1;
+  assert.strictEqual(getExactMatchCache(key, new Map()), null);
+  assert.strictEqual(Globals.searchCache.get(key), entry);
+  Globals.favoriteCache.set(key, { ...entry });
+  assert.deepStrictEqual(getExactMatchCache(key, new Map()), { results: [anime], favorite: true });
+  Globals.favoriteCache.set(key, { results: null });
+  assert.strictEqual(getExactMatchCache(key, new Map()), null);
+});
+
+function setupRecoveryCache(limit = 500) {
+  let time = 1000;
+  let generation = 1;
+  let signature = 'original';
+  let playable = true;
+  let favorite = false;
+  let ttl = 60000;
+  let searchCache = new Map([['Example_S1', { timestamp: time }], ['Example_S4', { timestamp: time }]]);
+  const cache = createRecoveryMatchCache({ now: () => time, limit });
+  const request = { title: 'Example', season: 1, episode: 84, year: 2016 };
+  const ticket = (next = request, preferredPlatform = '') => cache.capture(cache.ticket({ searchCache, request: next, preferredPlatform, signature, generation }));
+  const options = {
+    current: previous => ticket(previous.request, previous.preferredPlatform),
+    ttlMs: () => ttl, generation: () => generation, isFavorite: () => favorite, isPlayable: () => playable
+  };
+  const attempt = { title: 'Example', season: 1, episode: 84, matchOrigin: 'recovery', recoveryAvailable: true, recoverySeason: 4,
+    resAnime: { animeId: 1 }, resEpisode: { episodeId: 84, url: 'fixture:84' }, recoveryData: { private: true } };
+  return { cache, options, ticket, request, attempt, searchCache,
+    setTime: value => { time = value; }, setGeneration: value => { generation = value; }, setSignature: value => { signature = value; },
+    setPlayable: value => { playable = value; }, setFavorite: value => { favorite = value; }, setTtl: value => { ttl = value; },
+    replaceSearchCache: () => { searchCache = new Map(searchCache); } };
+}
+
+test('recovery cache keeps original identity and separates episode/year/platform', () => {
+  const state = setupRecoveryCache();
+  state.cache.write(state.ticket(), state.attempt, state.options);
+  const cached = state.cache.read(state.ticket(), state.options);
+  assert.equal(cached.episode, 84);
+  assert.equal(cached.recoveryData, undefined);
+  cached.resEpisode.url = 'mutated';
+  assert.equal(state.cache.read(state.ticket(), state.options).resEpisode.url, 'fixture:84');
+  for (const request of [{ ...state.request, year: 2020 }, { ...state.request, episode: 85 }, { ...state.request, season: 4 }]) {
+    assert.equal(state.cache.read(state.ticket(request), state.options), null);
+  }
+  assert.equal(state.cache.read(state.ticket(state.request, 'qiyi'), state.options), null);
+});
+
+test('recovery cache invalidates search, metadata, config and unavailable comments', () => {
+  const mutations = [
+    state => state.setTime(61000),
+    state => state.searchCache.clear(),
+    state => state.searchCache.set('Example_S4', { timestamp: 1000 }),
+    state => state.searchCache.get('Example_S4').timestamp = 0,
+    state => state.searchCache.set('Example_S2', { timestamp: 1000 }),
+    state => state.setGeneration(2),
+    state => state.setSignature('changed'),
+    state => state.setFavorite(true),
+    state => state.setPlayable(false),
+    state => state.setTtl(0),
+    state => state.replaceSearchCache()
+  ];
+  for (const mutate of mutations) {
+    const state = setupRecoveryCache();
+    state.cache.write(state.ticket(), state.attempt, state.options);
+    mutate(state);
+    assert.equal(state.cache.read(state.ticket(), state.options), null, String(mutate));
+  }
+  const state = setupRecoveryCache();
+  state.cache.write(state.ticket(), state.attempt, state.options);
+  state.searchCache.set('Unrelated_S4', { timestamp: 1000 });
+  assert.ok(state.cache.read(state.ticket(), state.options));
+});
+
+test('recovery cache ignores unknown outcomes and late configuration completions', () => {
+  const state = setupRecoveryCache();
+  state.cache.write(state.ticket(), { ...state.attempt, recoveryAvailable: false }, state.options);
+  assert.equal(state.cache.read(state.ticket(), state.options), null);
+  const old = state.ticket();
+  state.setSignature('changed'); state.ticket();
+  state.setSignature('original');
+  state.cache.write(old, state.attempt, state.options);
+  assert.equal(state.cache.read(state.ticket(), state.options), null);
+  const current = state.ticket();
+  state.setGeneration(2);
+  state.cache.write(current, state.attempt, state.options);
+  assert.equal(state.cache.read(state.ticket(), state.options), null);
+});
+
+test('recovery cache is bounded and does not extend the search catalog TTL', () => {
+  const state = setupRecoveryCache(2);
+  for (const episode of [84, 85, 86]) state.cache.write(state.ticket({ ...state.request, episode }), state.attempt, state.options);
+  assert.equal(state.cache.read(state.ticket(), state.options), null);
+  assert.ok(state.cache.read(state.ticket({ ...state.request, episode: 85 }), state.options));
+  state.setTime(60000);
+  state.cache.write(state.ticket(), state.attempt, state.options);
+  state.setTime(61000);
+  assert.equal(state.cache.read(state.ticket(), state.options), null);
+});
+
+test('recovery cache rejects a catalog refreshed during an asynchronous probe', () => {
+  const state = setupRecoveryCache();
+  const ticket = state.ticket();
+  state.searchCache.set('Example_S4', { timestamp: 2000 });
+  state.cache.write(ticket, state.attempt, state.options);
+  assert.equal(state.cache.read(state.ticket(), state.options), null);
+});
+
+test('匹配专用缓存按真实元数据失效，兼容旧标题且不误删同名前缀', () => {
+  reset();
+  const anime = makeAnime(576);
+  const details = new Map([['576', anime]]);
+  for (const year of [2019, 2020]) {
+    for (const season of [1, 2]) setMatchSearchCache('剧名', year, season, [anime], details, [`剧名 (${year}) -`]);
+  }
+  setMatchSearchCache('剧名外传', 2019, 1, [anime], details);
+  setSearchCache('剧名_S1', [anime], details);
+  setSearchCache('剧名', [anime], details);
+  setSearchCache('["match","剧名",2021,1]', [anime], details);
+  removeRelatedSearchCaches('剧名 (2019) -_S1', { matchOnly: true });
+  assert.equal(Globals.searchCache.has(matchSearchCacheKey('剧名', 2019, 1)), false);
+  assert.equal(Globals.searchCache.has(matchSearchCacheKey('剧名', 2019, 2)), false);
+  assert.equal(Globals.searchCache.has(matchSearchCacheKey('剧名', 2020, 1)), true);
+  assert.equal(Globals.searchCache.has('剧名_S1'), true);
+  removeRelatedSearchCaches('剧名', { matchOnly: true });
+  assert.equal(Globals.searchCache.has(matchSearchCacheKey('剧名', 2020, 1)), false);
+  assert.equal(Globals.searchCache.has('剧名_S1'), true);
+  removeRelatedSearchCaches('剧名_S2');
+  assert.deepEqual([...Globals.searchCache.keys()], [matchSearchCacheKey('剧名外传', 2019, 1), '["match","剧名",2021,1]']);
 });
 
 test('cache-util 弹幕缓存：命中返回评论、低于最小条数或过期则作废', () => {
@@ -204,6 +346,22 @@ test('cache-util cleanupExpiredIPs 只保留 1 分钟窗口内的记录', () => 
   assert.deepStrictEqual([...Globals.requestHistory.keys()].sort(), ['a', 'c'], '整条过期的 IP 记录被删除');
   assert.deepStrictEqual(Globals.requestHistory.get('a'), [now - 30_000], '部分过期时只保留窗口内时间戳');
   assert.deepStrictEqual(Globals.requestHistory.get('c'), [now - 1_000]);
+});
+
+test('cache-util cleanupExpiredIPs 按最小间隔节流：间隔内跳过，跨过间隔恢复清理', () => {
+  reset();
+  // 模块级节流时间独立于测试时钟，用足够大的时间步进保证与既有用例互不落入同一 10s 窗口
+  const t0 = 1_800_000_000_000;
+  Globals.requestHistory.set('stale', [t0 - 120_000]);
+  cleanupExpiredIPs(t0);
+  assert.equal(Globals.requestHistory.has('stale'), false, '首次调用执行清理');
+
+  Globals.requestHistory.set('stale2', [t0 - 120_000]);
+  cleanupExpiredIPs(t0 + 5_000);
+  assert.equal(Globals.requestHistory.has('stale2'), true, '距上次执行 5s 被节流跳过');
+
+  cleanupExpiredIPs(t0 + 10_001);
+  assert.equal(Globals.requestHistory.has('stale2'), false, '距上次执行超过 10s 恢复清理');
 });
 
 test('cache-util removeEarliestAnime / removeEpisodeByUrl / getEpisodeIdFloor', () => {

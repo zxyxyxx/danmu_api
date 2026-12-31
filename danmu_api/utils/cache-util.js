@@ -2,16 +2,20 @@ import { globals } from '../configs/globals.js';
 import { log } from './log-util.js'
 import { Anime } from "../models/dandan-model.js";
 import { simpleHash } from "./codec-util.js";
-import { loadFavorites, resolveFavoriteForSearchKeyword, saveFavorites } from "./favorite-util.js";
+import { loadFavorites, resolveFavoriteForSearchKeyword, saveFavorites, stripSeasonSuffix, acceptsFavoriteRequest } from "./favorite-util.js";
 import { bumpTraceSequence, getTraceRecords, replaceTraceRecords } from "./pipeline-trace.js";
 let fs, path;
 let nodeModulesPromise;
 async function loadFileCacheModules() {
-  nodeModulesPromise ||= Promise.all([import('fs'), import('path')]).catch(error => {
-    nodeModulesPromise = null;
-    throw error;
-  });
-  [fs, path] = await nodeModulesPromise;
+  if (globalThis.__FORWARD_WIDGET__ === true) {
+    throw new Error('Forward does not support filesystem caches');
+  } else {
+    nodeModulesPromise ||= Promise.all([import('fs'), import('path')]).catch(error => {
+      nodeModulesPromise = null;
+      throw error;
+    });
+    [fs, path] = await nodeModulesPromise;
+  }
 }
 
 // =====================
@@ -291,8 +295,8 @@ export function resolveEpisodeContextById(id, detailStore = null) {
     return null;
 }
 // 检查搜索缓存是否有效（未过期）
-export function isSearchCacheValid(keyword) {
-    if (resolveFavoriteForSearchKeyword(keyword)) {
+export function isSearchCacheValid(keyword, year = null) {
+    if (resolveFavoriteForSearchKeyword(keyword, year)) {
         return true;
     }
 
@@ -315,9 +319,9 @@ export function isSearchCacheValid(keyword) {
 }
 
 // 获取搜索缓存
-export function getSearchCache(keyword, detailsMap = null) {
+export function getSearchCache(keyword, detailsMap = null, year = null) {
     // 收藏剧集永久缓存优先命中（无 TTL、无数量上限）
-    const favorite = resolveFavoriteForSearchKeyword(keyword);
+    const favorite = resolveFavoriteForSearchKeyword(keyword, year);
     if (favorite) {
         const favoriteEntry = favorite.entry;
         log("info", `[cache] Using favorite cache for "${keyword}"`);
@@ -329,7 +333,7 @@ export function getSearchCache(keyword, detailsMap = null) {
         return favoriteEntry.results;
     }
 
-    if (isSearchCacheValid(keyword)) {
+    if (isSearchCacheValid(keyword, year)) {
         log("info", `[cache] Using search cache for "${keyword}"`);
         const cached = globals.searchCache.get(keyword);
 
@@ -342,6 +346,48 @@ export function getSearchCache(keyword, detailsMap = null) {
         return cached.results;
     }
     return null;
+}
+
+export function getExactMatchCache(key, detailsMap, year = null, season = null) {
+    const storedFavorite = globals.favoriteCache.get(key);
+    const favorite = acceptsFavoriteRequest(key, storedFavorite, year, season) ? storedFavorite : null;
+    const entry = favorite || globals.searchCache.get(key);
+    if (!entry || !Array.isArray(entry.results)) return null;
+    if (!favorite && (!Number.isFinite(entry.timestamp) || Date.now() - entry.timestamp > globals.searchCacheMinutes * 60000)) return null;
+    for (const anime of Array.isArray(entry.details) ? entry.details : []) storeAnimeDetail(detailsMap, anime);
+    return { results: entry.results, favorite: Boolean(favorite) };
+}
+
+export function matchSearchCacheKey(title, year, season) {
+    return JSON.stringify(['match', title, year, season]);
+}
+
+export function setMatchSearchCache(title, year, season, results, detailsMap, aliases = []) {
+    const key = matchSearchCacheKey(title, year, season);
+    setSearchCache(key, results, detailsMap);
+    const cached = globals.searchCache.get(key);
+    if (cached) {
+        cached.matchCacheTitle = title;
+        cached.matchCacheAliases = [...new Set(aliases.filter(Boolean))];
+        cached.matchRequestYear = year;
+    }
+}
+
+export function removeRelatedSearchCaches(keyword, { matchOnly = false, searchTitle = null } = {}) {
+    const title = stripSeasonSuffix(keyword);
+    const relatedTitles = new Set([title, searchTitle].filter(Boolean));
+    if (!matchOnly) {
+        for (const cached of globals.searchCache.values()) {
+            if (cached.matchCacheAliases?.includes(title) && cached.matchCacheTitle) relatedTitles.add(cached.matchCacheTitle);
+            if (cached.searchCacheAliases?.includes(title) && cached.searchCacheTitle) relatedTitles.add(cached.searchCacheTitle);
+        }
+    }
+    for (const [key, cached] of globals.searchCache) {
+        if (cached.matchCacheTitle === title || cached.matchCacheAliases?.includes(title)
+            || (!matchOnly && (relatedTitles.has(cached.searchCacheTitle) || cached.searchCacheAliases?.includes(title) || relatedTitles.has(stripSeasonSuffix(key))))) {
+            globals.searchCache.delete(key);
+        }
+    }
 }
 
 // 设置搜索缓存
@@ -367,6 +413,84 @@ export function setSearchCache(keyword, results, detailsMap = null) {
     log("info", `[cache] Cached search results for "${keyword}" (${results.length} animes)`);
 }
 
+let commentCacheGeneration = 0;
+let commentCacheEpoch = 0;
+const MAX_FORMATTED_CACHE_ENTRIES = 8;
+
+const ASS_FORMAT_ENV_KEYS = [
+    'assResolution',
+    'assFontName',
+    'assFontSize',
+    'assOpacity',
+    'assDisplayArea',
+    'assTopArea',
+    'assBottomIgnoreReserve',
+    'assScrollDuration',
+    'assStaticDuration',
+    'assBold',
+    'assOutline',
+    'assLineGap',
+    'assSideMargin',
+];
+
+export function isCommentCacheReusable(count) {
+    const cacheMinutes = Number(globals.commentCacheMinutes) || 0;
+    if (cacheMinutes <= 0) return false;
+    const minCount = Math.max(0, globals.commentCacheMinCount || 0);
+    return count > 0 && (minCount === 0 || count >= minCount);
+}
+
+export function buildFormatCacheKey(format, envs = {}) {
+    if (format === 'ass' || format === 'generic.ass') {
+        const signature = ASS_FORMAT_ENV_KEYS.map(key => `${key}=${envs?.[key] ?? ''}`).join('|');
+        return `ass:${signature}`;
+    }
+    const embedMode = envs?.danAnyExportEmbed || 'default';
+    return embedMode === 'default' ? format : `${format}:embed=${embedMode}`;
+}
+
+const MAX_STALE_COMMENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MIN_STALE_COMMENT_RETENTION_MS = 24 * 60 * 60 * 1000;
+const MAX_STALE_COMMENT_ENTRIES = 200;
+const staleCommentFallbackMap = new Map();
+
+export function getCommentStaleRetentionMs() {
+    const ttlMs = Math.max(0, Number(globals.commentCacheMinutes) || 0) * 60_000;
+    if (ttlMs <= 0) return 0;
+    return Math.min(MAX_STALE_COMMENT_RETENTION_MS, Math.max(MIN_STALE_COMMENT_RETENTION_MS, ttlMs * 12));
+}
+
+function isCommentEntryStaleRetainable(entry) {
+    if (!entry || !Array.isArray(entry.comments) || entry.comments.length === 0) return false;
+    const retentionMs = getCommentStaleRetentionMs();
+    if (retentionMs <= 0) return false;
+    return (Date.now() - entry.timestamp) <= retentionMs;
+}
+
+function rememberStaleCommentEntry(videoUrl, entry) {
+    if (!videoUrl || !isCommentEntryStaleRetainable(entry)) return;
+    staleCommentFallbackMap.delete(videoUrl);
+    staleCommentFallbackMap.set(videoUrl, {
+        comments: entry.comments,
+        timestamp: entry.timestamp,
+    });
+    if (staleCommentFallbackMap.size > MAX_STALE_COMMENT_ENTRIES) {
+        const oldestKey = staleCommentFallbackMap.keys().next().value;
+        staleCommentFallbackMap.delete(oldestKey);
+    }
+}
+
+export function getCommentCacheEpoch() {
+    return commentCacheEpoch;
+}
+
+export function clearCommentCache() {
+    commentCacheEpoch++;
+    globals.commentCache = new Map();
+    staleCommentFallbackMap.clear();
+    return commentCacheEpoch;
+}
+
 // 检查弹幕缓存是否有效（未过期）
 export function isCommentCacheValid(videoUrl) {
     if (!globals.commentCache.has(videoUrl)) {
@@ -387,13 +511,38 @@ export function isCommentCacheValid(videoUrl) {
     const cacheAgeMinutes = (now - cached.timestamp) / (1000 * 60);
 
     if (cacheAgeMinutes > globals.commentCacheMinutes) {
-        // 缓存已过期，删除它
+        // 过期条目移出主缓存（保持原有删除语义），同时暂存至兜底池供刷新失败时回退
+        rememberStaleCommentEntry(videoUrl, cached);
         globals.commentCache.delete(videoUrl);
         log("info", `[cache] Comment cache for "${videoUrl}" expired after ${cacheAgeMinutes.toFixed(2)} minutes`);
         return false;
     }
 
     return true;
+}
+
+export function getStaleCommentCache(videoUrl) {
+    if (globals.commentCache.has(videoUrl)) {
+        const cached = globals.commentCache.get(videoUrl);
+        if (isCommentEntryStaleRetainable(cached)) return cached.comments;
+    }
+    const stale = staleCommentFallbackMap.get(videoUrl);
+    if (!stale) return null;
+    if (!isCommentEntryStaleRetainable(stale)) {
+        staleCommentFallbackMap.delete(videoUrl);
+        return null;
+    }
+    return stale.comments;
+}
+
+export function getCommentCacheEntry(videoUrl) {
+    if (!isCommentCacheValid(videoUrl)) {
+        return null;
+    }
+    const entry = globals.commentCache.get(videoUrl);
+    if (!entry.tier) entry.tier = 'full';
+    if (!(entry.formatted instanceof Map)) entry.formatted = new Map();
+    return entry;
 }
 
 // 获取弹幕缓存
@@ -406,13 +555,27 @@ export function getCommentCache(videoUrl) {
 }
 
 // 设置弹幕缓存
-export function setCommentCache(videoUrl, comments) {
-    // 写入前先清理所有过期条目
-    sweepExpiredCache(globals.commentCache, globals.commentCacheMinutes, 'commentCache');
+export function setCommentCache(videoUrl, comments, options = {}) {
+    if (options.expectedEpoch !== undefined && options.expectedEpoch !== commentCacheEpoch) return null;
+    // 写入前先清理主缓存中的过期条目（过期条目自动转入兜底池）
+    const now = Date.now();
+    const expireMs = globals.commentCacheMinutes * 60 * 1000;
+    for (const [key, value] of globals.commentCache.entries()) {
+        if (value && (now - value.timestamp > expireMs)) {
+            rememberStaleCommentEntry(key, value);
+            globals.commentCache.delete(key);
+        }
+    }
 
+    staleCommentFallbackMap.delete(videoUrl);
+    const tier = options.tier === 'lite' ? 'lite' : 'full';
+    const generation = ++commentCacheGeneration;
     globals.commentCache.set(videoUrl, {
         comments: comments,
-        timestamp: Date.now()
+        timestamp: now,
+        tier,
+        generation,
+        formatted: new Map(),
     });
 
     // TTL 清理后仍未降回上限，则按插入顺序移除最早条目作为安全兜底
@@ -422,7 +585,69 @@ export function setCommentCache(videoUrl, comments) {
         log("info", `[cache] commentCache TTL清理后仍达上限，已移除最早条目: ${oldestKey}`);
     }
 
-    log("info", `[cache] Cached comments for "${videoUrl}" (${comments.length} comments)`);
+    log("info", `[cache] Cached comments for "${videoUrl}" (${comments.length} comments, tier=${tier})`);
+    return generation;
+}
+
+export function upgradeCommentCache(videoUrl, comments, options = {}) {
+    if (!Array.isArray(comments) || comments.length === 0) return null;
+    if (options.expectedEpoch !== undefined && options.expectedEpoch !== commentCacheEpoch) return null;
+    const existing = globals.commentCache.get(videoUrl);
+    if (!existing) return null;
+    if (options.expectedGeneration !== undefined && existing.generation !== options.expectedGeneration) {
+        return null;
+    }
+    const cacheAgeMinutes = (Date.now() - existing.timestamp) / (1000 * 60);
+    if (cacheAgeMinutes > globals.commentCacheMinutes) {
+        globals.commentCache.delete(videoUrl);
+        return null;
+    }
+
+    const nextGeneration = ++commentCacheGeneration;
+    globals.commentCache.set(videoUrl, {
+        comments,
+        timestamp: Date.now(),
+        tier: 'full',
+        generation: nextGeneration,
+        formatted: new Map(),
+    });
+    log("info", `[cache] Upgraded comment cache for "${videoUrl}" from ${existing.tier || 'lite'} to full (${comments.length} comments)`);
+    return nextGeneration;
+}
+
+export function getFormattedCommentCache(videoUrl, formatKey) {
+    if (!videoUrl || !formatKey) return null;
+    const entry = getCommentCacheEntry(videoUrl);
+    if (!entry) return null;
+    const cached = entry.formatted.get(formatKey);
+    if (!cached) return null;
+    return {
+        result: cached.result,
+        tier: cached.tier,
+        generation: entry.generation,
+        commentTier: entry.tier,
+    };
+}
+
+export function setFormattedCommentCache(videoUrl, formatKey, result, options = {}) {
+    if (!videoUrl || !formatKey || !result) return false;
+    if (options.expectedEpoch !== undefined && options.expectedEpoch !== commentCacheEpoch) return false;
+    const entry = globals.commentCache.get(videoUrl);
+    if (!entry) return false;
+    if (options.expectedGeneration !== undefined && entry.generation !== options.expectedGeneration) {
+        return false;
+    }
+    if (!(entry.formatted instanceof Map)) entry.formatted = new Map();
+    const tier = options.tier === 'lite' ? 'lite' : 'full';
+    const current = entry.formatted.get(formatKey);
+    if (current?.tier === 'full' && tier === 'lite') return false;
+
+    if (!entry.formatted.has(formatKey) && entry.formatted.size >= MAX_FORMATTED_CACHE_ENTRIES) {
+        const oldestFormat = entry.formatted.keys().next().value;
+        entry.formatted.delete(oldestFormat);
+    }
+    entry.formatted.set(formatKey, { result, tier });
+    return true;
 }
 
 // 清理计数器时也要保留仍被索引或详情引用的 ID 上界。
@@ -839,7 +1064,13 @@ export function getPreferAnimeId(title, season = null) {
 }
 
 // 清理所有过期的 IP 记录（超过 1 分钟没有请求的 IP）
+// 每次限流检查都会调用全表扫描，按最小间隔节流：间隔内的调用直接跳过（短时间内重复清理无新增可清）
+const IP_CLEANUP_MIN_INTERVAL = 10 * 1000;
+let lastIpCleanupAt = 0;
+
 export function cleanupExpiredIPs(currentTime) {
+  if (currentTime - lastIpCleanupAt < IP_CLEANUP_MIN_INTERVAL) return;
+  lastIpCleanupAt = currentTime;
   const oneMinute = 60 * 1000;
   let cleanedCount = 0;
 
@@ -1173,4 +1404,64 @@ export async function judgeLocalCacheValid(urlPath, deployPlatform) {
       globals.localCacheValid = false;
     }
   }
+}
+
+export function createRecoveryMatchCache({ now = Date.now, limit = 500 } = {}) {
+  const stores = new WeakMap();
+  const keyFor = ticket => JSON.stringify([ticket.request.title, ticket.request.season, ticket.request.episode, ticket.request.year ?? null, ticket.preferredPlatform || null]);
+  const catalogSnapshot = ticket => [...ticket.searchCache].filter(([key]) =>
+    key === ticket.request.title || key.startsWith(`${ticket.request.title}_S`))
+    .map(([key, entry]) => ({ key, entry, timestamp: entry.timestamp }));
+  const unchanged = (ticket, snapshot) => {
+    const current = catalogSnapshot(ticket);
+    return current.length === snapshot.length && snapshot.every(row => {
+      const entry = ticket.searchCache.get(row.key);
+      return entry === row.entry && entry?.timestamp === row.timestamp;
+    });
+  };
+  const validTicket = (ticket, options) => {
+    const current = options.current(ticket);
+    return current && current.store === ticket.store && current.searchCache === ticket.searchCache && current.signature === ticket.signature
+      && options.generation() === ticket.generation;
+  };
+  return {
+    ticket(input) {
+      let store = stores.get(input.searchCache);
+      if (!store || store.signature !== input.signature || store.generation !== input.generation) {
+        store = { signature: input.signature, generation: input.generation, entries: new Map() };
+        stores.set(input.searchCache, store);
+      }
+      return { ...input, store };
+    },
+    capture(ticket) {
+      return { ...ticket, catalogs: catalogSnapshot(ticket) };
+    },
+    read(ticket, options) {
+      const key = keyFor(ticket);
+      const cached = ticket.store.entries.get(key);
+      if (!cached) return null;
+      const ttl = options.ttlMs();
+      if (!(ttl > 0) || !validTicket(ticket, options) || now() - cached.timestamp >= ttl
+          || !unchanged(ticket, cached.catalogs)
+          || cached.catalogs.some(row => now() - row.timestamp >= ttl)
+          || options.isFavorite(`${ticket.request.title}_S${cached.attempt.recoverySeason}`)
+          || !options.isPlayable(cached.attempt)) {
+        ticket.store.entries.delete(key);
+        return null;
+      }
+      return structuredClone(cached.attempt);
+    },
+    write(ticket, attempt, options) {
+      if (!attempt.recoveryAvailable || !(options.ttlMs() > 0) || !validTicket(ticket, options)
+          || options.isFavorite(`${ticket.request.title}_S${attempt.recoverySeason}`) || !options.isPlayable(attempt)) return;
+      const catalogs = ticket.catalogs;
+      if (!catalogs?.length || !unchanged(ticket, catalogs)) return;
+      const { recoveryData, ...result } = attempt;
+      for (const [key, cached] of ticket.store.entries) {
+        if (now() - cached.timestamp >= options.ttlMs()) ticket.store.entries.delete(key);
+      }
+      ticket.store.entries.set(keyFor(ticket), { timestamp: now(), catalogs, attempt: structuredClone(result) });
+      while (ticket.store.entries.size > limit) ticket.store.entries.delete(ticket.store.entries.keys().next().value);
+    }
+  };
 }

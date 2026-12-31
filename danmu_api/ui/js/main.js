@@ -171,6 +171,42 @@ function buildApiUrl(path, isSystemPath = false) {
     return res;
 }
 
+function applyAnimeCoverFallback(img) {
+    if (!img || img.dataset?.coverFallbackApplied) return;
+    if (img.dataset) img.dataset.coverFallbackApplied = '1';
+    img.onerror = null;
+    img.src = "data:image/svg+xml;charset=UTF-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='150' height='200'%3E%3Crect width='150' height='200' fill='%2320242b'/%3E%3Ctext x='75' y='100' fill='%238b98a9' font-size='14' text-anchor='middle' dominant-baseline='middle'%3E%E6%9A%82%E6%97%A0%E5%B0%81%E9%9D%A2%3C/text%3E%3C/svg%3E";
+}
+
+// 配置项按声明顺序排列，未在声明表中的变量按原始顺序追加，显示顺序与配置读取顺序无关
+function orderEnvKeysByDeclaration(originalKeys, declaredKeys) {
+  const declared = declaredKeys.filter(key => originalKeys.includes(key));
+  const extras = originalKeys.filter(key => !declaredKeys.includes(key));
+  return declared.concat(extras);
+}
+
+// 按声明顺序把环境变量归入分类，供系统设置页按分类渲染
+function groupEnvVarsByCategory(originalEnvVars, envVarConfig) {
+  const categorized = {};
+  const declaredKeys = Object.keys(envVarConfig || {});
+  orderEnvKeysByDeclaration(Object.keys(originalEnvVars), declaredKeys).forEach(key => {
+    const varConfig = envVarConfig?.[key] || { category: 'system', type: 'text', description: '未分类配置项' };
+    const category = varConfig.category || 'system';
+    if (!categorized[category]) categorized[category] = [];
+    categorized[category].push({
+      key: key,
+      value: originalEnvVars[key],
+      description: varConfig.description || '',
+      type: varConfig.type || 'text',
+      min: varConfig.min,
+      max: varConfig.max,
+      options: varConfig.options || [],
+      sources: varConfig.sources || null
+    });
+  });
+  return categorized;
+}
+
 // 从API加载真实环境变量数据
 function loadEnvVariables() {
     // 从API获取真实配置数据
@@ -205,32 +241,7 @@ function loadEnvVariables() {
             });
 
             // 重新组织数据结构以适配现有UI
-            envVariables = {};
-            
-            // 将原始环境变量转换为UI所需格式
-            // 这里需要将原始环境变量按类别组织
-            Object.keys(originalEnvVars).forEach(key => {
-                // 从envVarConfig获取配置信息
-                const varConfig = config.envVarConfig?.[key] || { category: 'system', type: 'text', description: '未分类配置项' };
-                const category = varConfig.category || 'system';
-                
-                // 如果该分类不存在，创建它
-                if (!envVariables[category]) {
-                    envVariables[category] = [];
-                }
-                
-                // 添加到对应分类，包含完整的配置信息
-                envVariables[category].push({
-                    key: key,
-                    value: originalEnvVars[key],
-                    description: varConfig.description || '',
-                    type: varConfig.type || 'text',
-                    min: varConfig.min,
-                    max: varConfig.max,
-                    options: varConfig.options || [], // 仅对 select 和 multi-select 类型有效
-                    sources: varConfig.sources || null // 仅对 DANMU_OFFSET 等需要来源配置的有效
-                });
-            });
+            envVariables = groupEnvVarsByCategory(originalEnvVars, config.envVarConfig);
             
             // 渲染环境变量列表
             renderEnvList();
@@ -788,9 +799,9 @@ const DANMAKU_DICT = [
     // 常规流行语等
     '弹幕', 'Danmaku', 'Bullet Chat', 'Barrage', 'Comment', 'コメント', 'バレットチャット', '幕弹', '弹幕引擎运行中', '彈幕 API 已就绪', '弹幕陪你看', '有弹幕才有氛围~', '弹幕即正义', '请合理使用', '公益服务请适当调高缓存避免滥用', '感谢大佬', 'PR 欢迎', 'Star 一下', 'LogVar', 'LogVar可能会倒闭但绝对不会变质', '(≧▽≦)', '(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧', 'Σ(°△°|||)︴', '٩(◕‿◕｡)۶', '—=≡Σ((( つ•̀ω•́)つ', '✨', '⭐', '🌸', '🎬', '💫', '📺', '🔥', '🚀', '抢沙发', '前排出售瓜子矿泉水', '潜水出来冒个泡', '酱紫啊', '太有才了', '膜拜大神', '火钳刘明', '神马都是浮云', '给力', '不管你信不信，反正我是信了', '矮油~', '哎哟，不错哦', '元芳，你怎么看', '233333', '666', '不明觉厉', '喜大普奔', '我和我的小伙伴们都惊呆了', '野生字幕君', '开口跪', '镇站之宝', '教练我想打篮球', '经费在燃烧', '你指尖跃动的电光', '是我此生不灭的信仰', '颜表立', '此生无悔入东方，来世愿生幻想乡', '梦が始まる', '战斗力只有5的渣渣', '马猴烧酒', '前方高能', '高能预警', '空降成功', '进度条保命', '战歌起', '正片开始', '名场面', '泪目', '见证历史', '撒花🎉', '完结撒花', '喵~', '这也在你的计算之中吗', '恭喜你发现宝藏', '囍', 'av170001', '真实', '下次一定', '你币有了', 'awsl', '注入灵魂', '神仙打架', '草(一种植物)', '不愧是你', '好耶', '爷青回', '芜湖', '血压起来了', 'DNA动了', '绷不住了', '绝绝子', '破防了', '优雅永不过时', '电子榨菜', '哈基米', '啊？', '命运的齿轮开始转动', '尊嘟假嘟', '硬控', '情绪价值', '电子布洛芬', 'city不city', '小孩哥', '小孩姐', 'Next Level', '上大分', '天命人', '广智救我', '接', '致敬', '何意味', '人生易如反掌', '淡人', '听劝', '真是一 pair 苦命鸳鸯啊', '谷子', '爱你老己', '生命力', '活人感', '敬自己一杯', '超绝松弛感', '顶级理解', '我的身材很曼妙', '是啊，吃什么', '恭喜爹可以称帝了！', '夯爆了', '班味消除', '中国人能飞', '中国人会飞', '牛来',
     // TG 管理员与活跃人员
-    '鸽子', '豆佬', '@一路走来', '@摆烂 10','@𝒏𝒆𝒌𝒐', '@sleep', '@Aurora', '@🐳𝔀𝓭𝓷𝓶𝓵𝓰𝓫𝓭', '@mask','@我勒个豆儿', '@从', '@比企谷 雪乃', '@水东', '@一只歌鸽子(半夜看到我叫我滚去睡觉', '@狗剩', '@马牛逼',
+    '鸽子', '豆佬', '@一路走来', '@摆烂 10','@𝒏𝒆𝒌𝒐', '@sleep', '@Aurora', '@🐳𝔀𝓭𝓷𝓶𝓵𝓰𝓫𝓭', '@mask','@我勒个豆儿', '@从', '@比企谷 雪乃', '@水东', '@一只歌鸽子(半夜看到我叫我滚去睡觉', '@Rinne', '@狗剩', '@马牛逼',
     // github 贡献者
-    '@huangxd-', '@wan0ge', '@woleigedouer', '@Wo254992', '@lilixu3','@Celestials316', '@dyphire', '@piaoyizy', '@xiaoQQya', '@liixing','@goodcommunication', '@Mr-Quin', '@chason-zhao', '@DemoJameson','@rinnein', '@Lampon', '@zcw199604', '@Mashiro000', '@wade6716','@xlmc', '@mz289', '@sugarbliss', '@Backsoon0', '@ynsen', '@karasushin', '@desmond9527',
+    '@huangxd-', '@wan0ge', '@woleigedouer', '@Wo254992', '@lilixu3','@Celestials316', '@dyphire', '@piaoyizy', '@xiaoQQya', '@liixing','@goodcommunication', '@Mr-Quin', '@chason-zhao', '@DemoJameson','@rinnein', '@Lampon', '@zcw199604', '@Mashiro000', '@wade6716','@xlmc', '@mz289', '@sugarbliss', '@Backsoon0', '@ynsen', '@karasushin', '@desmond9527', '@xiaoyao20084321', '@kahonanami', '@syks0121', '@BalderSKY',
 ];
 
 // 背景弹幕发射间隔 0.5~1.5s

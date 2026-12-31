@@ -697,7 +697,7 @@ export default class LeshiSource extends BaseSource {
         "type": "leshi",
         "segment_start": startTime,
         "segment_end": endTime,
-        "url": `https://hd-my.le.com/danmu/list?vid=${videoId}&start=${startTime}&end=${endTime}&callback=vjs_${Date.now()}`
+        "url": `https://hd-my.le.com/danmu/list?vid=${videoId}&start=${startTime + 5}&amount=2000&callback=vjs_${Date.now()}`
       });
     }
 
@@ -752,6 +752,14 @@ export default class LeshiSource extends BaseSource {
       log("warn", `[leshi] 获取视频时长失败: ${e}，使用默认值2400秒`);
       return 2400;
     }
+  }
+
+  buildDanAnyPayload(comments) {
+    return {
+      adapterId: 'dan_any.adapter.leshi-json',
+      payload: comments,
+      options: { platformTag: 'leshi', extractLikes: false },
+    };
   }
 
   formatComments(comments) {

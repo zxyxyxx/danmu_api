@@ -7,6 +7,16 @@ import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
+import { resolveSourceChannels } from '../utils/source-channels.js';
+
+const XIGUA_HOSTS = Object.freeze({
+  main: 'https://api.ixigua.com',
+  backup: 'https://api3-normal-c-hl.ixigua.com',
+});
+const XIGUA_HEADERS = Object.freeze({
+  "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/603.1.30 (KHTML, like Gecko) Version/17.5 Mobile/15A5370a Safari/602.1",
+  "referer": "https://m.ixigua.com/",
+});
 
 // =====================
 // 获取西瓜视频弹幕
@@ -14,15 +24,30 @@ import { SegmentListResponse } from '../models/dandan-model.js';
 class XiguaSource extends BaseSource {
   async search(keyword) {
     try {
-      const searchUrl = `https://m.ixigua.com/s/${keyword}`;
+      const searchUrl = `https://m.ixigua.com/s/${encodeURIComponent(keyword)}`;
 
-      const searchResp = await httpGet(searchUrl, {
-        headers: {
-          "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/603.1.30 (KHTML, like Gecko) Version/17.5 Mobile/15A5370a Safari/602.1"
+      const retryStatusCodes = [500, 502, 503, 504];
+      let searchResp;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        searchResp = await httpGet(searchUrl, {
+          headers: {
+            "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/603.1.30 (KHTML, like Gecko) Version/17.5 Mobile/15A5370a Safari/602.1"
+          },
+          validStatusCodes: retryStatusCodes,
+          bypassCache: attempt > 0,
+        });
+        const status = Number(searchResp?.statusCode ?? searchResp?.status ?? 200);
+        if (attempt === 0 && retryStatusCodes.includes(status)) {
+          log("warn", `[xigua] 搜索 HTTP ${status}，重试一次`);
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
         }
-      });
+        if (status >= 400) throw new Error(`搜索 HTTP ${status}`);
+        break;
+      }
 
-      const html = searchResp.data;
+      const html = searchResp?.data;
+      if (typeof html !== "string") throw new Error("搜索响应不是有效的 HTML 文本");
       const animes = [];
 
       // 首先提取包含"相关视频"的section (注意:s-long-video-card后面可能还有其他内容)
@@ -345,7 +370,7 @@ class XiguaSource extends BaseSource {
         format: "json"
       });
 
-      const danmuUrl = `https://ib.snssdk.com/vapp/danmaku/list/v1/?${danmuQueryString}`;
+      const danmuUrl = `https://api.ixigua.com/vapp/danmaku/list/v1/?${danmuQueryString}`;
       
       segmentList.push({
         "type": "xigua",
@@ -362,27 +387,50 @@ class XiguaSource extends BaseSource {
   }
 
   async getEpisodeSegmentDanmu(segment) {
+    const canonicalUrl = segment.url.replace(
+      /^(https?:\/\/)ib\.snssdk\.com(?=\/vapp\/danmaku\/list\/v1\/(?:[?#]|$))/i,
+      '$1api.ixigua.com'
+    );
+    let urls = [canonicalUrl];
     try {
-      const response = await httpGet(segment.url, {
-        headers: {
-          "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/603.1.30 (KHTML, like Gecko) Version/17.5 Mobile/15A5370a Safari/602.1"
-        },
-        retries: 1,
-      });
-
-      // 处理响应数据并返回 contents 格式的弹幕
-      let contents = [];
-      if (response && response.data) {
-        const parsedData = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
-        const danmakuList = parsedData.data ?? [];
-        contents.push(...danmakuList);
+      const parsed = new URL(canonicalUrl);
+      const knownHost = /^(?:ib\.snssdk\.com|api\.ixigua\.com|api3-normal-c-hl\.ixigua\.com)$/i.test(parsed.hostname);
+      if (knownHost && parsed.pathname === '/vapp/danmaku/list/v1/') {
+        const pathWithQuery = canonicalUrl.slice(canonicalUrl.indexOf('/vapp/danmaku/list/v1/'));
+        const channels = resolveSourceChannels('xigua').filter(channel => XIGUA_HOSTS[channel]);
+        const mapped = [...new Set(channels.map(channel => `${parsed.protocol}//${XIGUA_HOSTS[channel].slice('https://'.length)}${pathWithQuery}`))];
+        if (mapped.length) urls = mapped;
       }
-
-      return contents;
-    } catch (error) {
-      log("error", "[xigua] 请求分片弹幕失败:", error);
-      return []; // 返回空数组而不是抛出错误，保持与getEpisodeDanmu一致的行为
+    } catch {
+      // 非标准 URL 保留原地址
     }
+
+    for (const url of urls) {
+      try {
+        const response = await httpGet(url, {
+          headers: XIGUA_HEADERS,
+          retries: 1,
+        });
+        const parsedData = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
+        const danmakuList = parsedData?.data;
+        if (Array.isArray(danmakuList)) return danmakuList;
+      } catch (error) {
+        log("error", "[xigua] 请求分片弹幕失败:", {
+          message: error.message,
+          name: error.name,
+          code: error.cause?.code || error.code,
+        });
+      }
+    }
+    return [];
+  }
+
+  buildDanAnyPayload(comments) {
+    return {
+      adapterId: 'dan_any.adapter.xigua-json',
+      payload: comments,
+      options: { platformTag: 'xigua', extractLikes: true, preserveGradient: true },
+    };
   }
 
   formatComments(comments) {

@@ -13,10 +13,20 @@ let currentInterfaceTrace = null;
 // 配置覆盖区筛选：all 全部、used 仅已读取、hit 仅已命中
 let interfaceConfigFilter = 'all';
 
+// 接口路径可能含非法 percent 编码，解码失败时按原文展示
+function safeDecodePath(path) {
+    const raw = String(path || '');
+    try {
+        return decodeURIComponent(raw);
+    } catch (error) {
+        return raw;
+    }
+}
+
 // 单条请求记录：接口、方法、IP、时间与参数，带详情入口
 function renderRecordRow(record) {
     // 接口路径、IP 与请求参数来自客户端输入，渲染前必须转义，避免请求记录页执行注入内容
-    const interfaceName = escapeHtml(decodeURIComponent(record.interface)) || '未知接口';
+    const interfaceName = escapeHtml(safeDecodePath(record.interface)) || '未知接口';
     const params = record.params || {};
     const timestamp = record.timestamp ? new Date(record.timestamp).toLocaleString('zh-CN') : '未知时间';
     const method = escapeHtml(record.method || 'GET');
@@ -248,6 +258,7 @@ const idValueCollapseLength = 180;
 
 // 结构化取值的字段中文名，界面以中文为主、原始键名以次要样式保留给开发者
 const idFieldLabels = {
+    legacyRequestTitle: '清理前剧名', requestTitle: '翻译前剧名',
     // 搜索与匹配
     q: '搜索词', keyword: '搜索词', season: '季', episode: '集', year: '年份', animeId: '剧集 ID',
     fileName: '文件名', sources: '检索源', rawCount: '原始候选', removedBy: '剔除',
@@ -255,7 +266,7 @@ const idFieldLabels = {
     cachedCount: '缓存条数', hit: '命中', cacheKey: '缓存键', ttlMinutes: '有效期（分钟）',
     finalCount: '最终条数', searchCacheWritten: '已写入搜索缓存', mergedCount: '合并后条数', crossSeasonApplied: '跨季扩展',
     mappingHit: '映射命中', candidate: '映射结果', mappingApplied: '应用映射',
-    finalSubjectId: '最终剧集 ID', isMatched: '是否匹配', matchCount: '匹配条数',
+    finalSubjectId: '最终剧集 ID', isMatched: '是否匹配', matchCount: '匹配条数', matchOrigin: '匹配来源', spilloverPath: '顺延路径',
     matched: '是否匹配', episodeId: '集 ID', startSeason: '起始季', endSeason: '结束季',
     boundaryCount: '季边界数',
     // 映射规则
@@ -263,7 +274,7 @@ const idFieldLabels = {
     remoteRules: '远程规则数', platform: '平台', rule: '命中规则', url: '地址', triedKeys: '尝试过的键',
     titleMappingTable: '本机映射规则数', titleMappingTableUrl: '远程标题映射地址',
     autoMatchMappingTableUrl: '远程季集映射地址', useBangumiData: '使用 Bangumi Data',
-    titleToChinese: '标题转中文',
+    titleToChinese: '标题转中文', convertedTitle: '转换后标题', queryTitle: 'TMDB 查询词',
     // 分集与详情
     anime: '剧名', animeTitle: '剧名', requestedEpisode: '请求集数', searchedAnime: '搜索到的剧集数', matchedEpisodeTitles: '命中集标题',
     animeCount: '剧名数', episodeCount: '集数', fromRequestStore: '来自本次请求缓存',
@@ -275,7 +286,7 @@ const idFieldLabels = {
     segmentStart: '片段起点（秒）', segmentEnd: '片段终点（秒）',
     linkOffset: '链接偏移', linkOffsetPercent: '链接偏移按百分比', ruleOffset: '规则偏移', percent: '按百分比', matchedTitle: '参与匹配的剧名',
     // 弹幕候选与收藏
-    keywords: '检索关键词', candidateKeywords: '候选关键词', candidateCount: '候选数',
+    keywords: '检索关键词', candidateKeywords: '候选关键词', candidateCount: '候选数', candidateYears: '候选年份', partialScan: '因版本歧义停止扫描',
     favoriteName: '收藏名', topScore: '最高匹配分',
     favoriteSupported: '收藏功能可用', schedule: '刷新计划', refreshSchedule: '已生效的刷新计划',
     合并组: '合并组', 单源保留: '单源保留', 结果: '结果', 副源: '副源', 说明: '说明',

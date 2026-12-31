@@ -6,10 +6,22 @@ dotenv.config();
 import test from 'node:test';
 import assert from 'node:assert';
 import { Globals, globals } from '../../configs/globals.js';
-import BilibiliSource from '../../sources/bilibili.js';
+import BilibiliSource, { applyCombinedSegmentWindow, parseDmSegConfig } from '../../sources/bilibili.js';
 import { withMockFetch, mockJsonResponse, resetSearchState } from '../helpers/context.js';
 
 const SEASON_URL_PREFIX = 'https://api.bilibili.com/pgc/view/web/season?season_id=';
+
+test('BilibiliSource 合并分 P 时丢弃非法时间而不是映射到 0 秒', () => {
+  const comments = applyCombinedSegmentWindow([
+    { progress: 5000, mode: 1, color: 16777215, content: '有效弹幕' },
+    { progress: 'invalid', mode: 1, color: 16777215, content: '非法时间' },
+    { progress: -1000, mode: 1, color: 16777215, content: '负时间' },
+    { progress: 20000, mode: 1, color: 16777215, content: '窗口外' },
+  ], { start: 0, end: 10, offset: 2 });
+
+  assert.deepEqual(comments.map(comment => comment.content), ['有效弹幕']);
+  assert.equal(comments[0].progress, 7000);
+});
 
 test('BilibiliSource should resolve b23.tv short links from redirect location', async () => {
   Globals.init({});
@@ -62,6 +74,31 @@ test('BilibiliSource should return the original short link when the request fail
   }, async () => {
     assert.equal(await source.resolveB23Link(shortUrl), shortUrl);
   });
+});
+
+test('BilibiliSource should request danmaku segments with a modern browser UA and referer', async () => {
+  Globals.init({});
+  const source = new BilibiliSource();
+  const segment = {
+    url: 'https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=1222&segment_index=1',
+  };
+  let requestHeaders;
+
+  const comments = await withMockFetch(async (url, options = {}) => {
+    requestHeaders = options.headers;
+    return {
+      ok: true,
+      status: 200,
+      url: String(url),
+      headers: new Headers(),
+      arrayBuffer: async () => new ArrayBuffer(0),
+    };
+  }, () => source.getEpisodeSegmentDanmu(segment));
+
+  assert.deepEqual(comments, []);
+  assert.match(requestHeaders['User-Agent'], /Chrome\/131\./);
+  assert.doesNotMatch(requestHeaders['User-Agent'], /Chrome\/91\./);
+  assert.equal(requestHeaders.Referer, 'https://www.bilibili.com/');
 });
 
 test('BilibiliSource should map season type names to media types', () => {
@@ -299,4 +336,170 @@ test('BilibiliSource should map comment like counts', () => {
 
   assert.strictEqual(formatted[0].like, 12);
   assert.strictEqual(formatted[1].like, 0);
+});
+
+test('BilibiliSource should label the dub version from the season title', async () => {
+  resetSearchState();
+  const source = new BilibiliSource();
+  const episodes = [{ id: 1719148, title: '1', show_title: '1', aid: 1, cid: 11 }];
+  const body = { code: 0, result: { title: '假面骑士ZZZ（中配）', main_section: { episodes } } };
+
+  await withMockFetch(async (url) => {
+    assert.ok(String(url).startsWith(SEASON_URL_PREFIX), `不应请求其它接口: ${url}`);
+    return mockJsonResponse(body, String(url));
+  }, async () => {
+    await source.handleAnimes(
+      [{ mediaId: 'ss109701', title: '假面骑士ZZZ', year: 2025, type: '日韩剧', imageUrl: '', fromDouban: true }],
+      '假面骑士ZZZ',
+      []
+    );
+  });
+
+  const anime = globals.animes[0];
+  assert.ok(anime, '应写入缓存');
+  assert.match(anime.animeTitle, /假面骑士ZZZ（国语版）/, '季标题的配音标注按归一名称进入 animeTitle');
+});
+
+test('BilibiliSource should not label the dub version for non-douban entries', async () => {
+  resetSearchState();
+  const source = new BilibiliSource();
+  const episodes = [{ id: 1719148, title: '1', show_title: '1', aid: 1, cid: 11 }];
+  const body = { code: 0, result: { title: '假面骑士ZZZ（中配）', main_section: { episodes } } };
+
+  await withMockFetch(async (url) => {
+    assert.ok(String(url).startsWith(SEASON_URL_PREFIX), `不应请求其它接口: ${url}`);
+    return mockJsonResponse(body, String(url));
+  }, async () => {
+    await source.handleAnimes(
+      [{ mediaId: 'ss109701', title: '假面骑士ZZZ', year: 2025, type: '日韩剧', imageUrl: '' }],
+      '假面骑士ZZZ',
+      []
+    );
+  });
+
+  // 官方源的条目标题来自平台搜索，标题体系由平台决定，季标题标注不参与
+  assert.equal(globals.animes[0].animeTitle, '假面骑士ZZZ(2025)【日韩剧】from bilibili');
+});
+
+test('BilibiliSource should keep regular episodes when previews are filtered out', async () => {
+  resetSearchState();
+  const source = new BilibiliSource();
+  const episodes = [
+    { id: 3154205, title: '23', show_title: '第23集预告', badge: '预告', section_type: 1, aid: 3, cid: 13 },
+    { id: 2445158, title: '23', show_title: '第23话 摧毁', section_type: 1, aid: 2, cid: 12 },
+    { id: 2445159, title: '24', show_title: '第24话 重逢', section_type: 0, aid: 1, cid: 11 },
+  ];
+  const body = { code: 0, result: { title: '假面骑士ZZZ', main_section: { episodes } } };
+
+  await withMockFetch(async (url) => {
+    assert.ok(String(url).startsWith(SEASON_URL_PREFIX), `不应请求其它接口: ${url}`);
+    return mockJsonResponse(body, String(url));
+  }, async () => {
+    await source.handleAnimes(
+      [{ mediaId: 'ss109700', title: '假面骑士ZZZ', year: 2025, type: '日韩剧', imageUrl: '' }],
+      '假面骑士ZZZ',
+      []
+    );
+  });
+
+  // section_type=1 但标题不是预告的条目保留，避免把正片当预告过滤
+  assert.deepStrictEqual(globals.animes[0].links.map(link => link.title), [
+    '【bilibili1】 第23话 摧毁',
+    '【bilibili1】 第24话 重逢',
+  ]);
+});
+
+test('BilibiliSource should add the sibling dub season for douban entries', async () => {
+  resetSearchState();
+  const source = new BilibiliSource();
+  const seasons = [{ season_id: 109700, season_title: 'ZZZ' }, { season_id: 109701, season_title: 'ZZZ(中配)' }];
+  const mainEpisodes = [{ id: 1, title: '1', show_title: '第1话 开始', aid: 1, cid: 1 }];
+  const siblingEpisodes = [{ id: 2, title: '1', show_title: '第1话 开始', aid: 2, cid: 2 }];
+
+  await withMockFetch(async (url) => {
+    const target = String(url);
+    if (target.includes('season_id=109701')) {
+      return mockJsonResponse({ code: 0, result: { title: '假面骑士ZZZ（中配）', seasons, episodes: mainEpisodes } }, target);
+    }
+    if (target.includes('season_id=109700')) {
+      return mockJsonResponse({ code: 0, result: { title: '假面骑士ZZZ', seasons, episodes: siblingEpisodes } }, target);
+    }
+    return mockJsonResponse({}, target);
+  }, async () => {
+    await source.handleAnimes(
+      [{ mediaId: 'ss109701', title: '假面骑士ZZZ', year: 2025, type: '日韩剧', imageUrl: '', fromDouban: true }],
+      '假面骑士ZZZ',
+      []
+    );
+  });
+
+  const titles = globals.animes.map(anime => anime.animeTitle);
+  assert.equal(titles.length, 2, '两个配音季都作为候选');
+  assert.match(titles.join('|'), /假面骑士ZZZ（国语版）/);
+  assert.match(titles.join('|'), /假面骑士ZZZ\(2025\)/, '另一季标题以去标注标题为基，不带中配字样');
+});
+
+test('BilibiliSource should keep a regular episode whose title contains the preview word', async () => {
+  resetSearchState();
+  const source = new BilibiliSource();
+  const episodes = [
+    { id: 1, title: '23', show_title: '第23话 预告成真', section_type: 0, badge: '会员', aid: 1, cid: 11 },
+    { id: 2, title: '24', show_title: '第24话 预告片风波', section_type: 1, badge: '', aid: 2, cid: 12 },
+    { id: 3, title: '25', show_title: '来自杀手的预告', section_type: 1, badge: '', aid: 3, cid: 13 },
+    { id: 4, title: '26', show_title: '第25集预告', section_type: 1, badge: '', aid: 4, cid: 14 },
+  ];
+  const body = { code: 0, result: { title: '测试剧', main_section: { episodes } } };
+
+  await withMockFetch(async (url) => {
+    assert.ok(String(url).startsWith(SEASON_URL_PREFIX), `不应请求其它接口: ${url}`);
+    return mockJsonResponse(body, String(url));
+  }, async () => {
+    await source.handleAnimes(
+      [{ mediaId: 'ss1', title: '测试剧', year: 2025, type: '日韩剧', imageUrl: '' }],
+      '测试剧',
+      []
+    );
+  });
+
+  // 正片标题含「预告」二字或以「预告」结尾但非「第N集预告」形态时保留；「第N集预告」才排除
+  assert.deepStrictEqual(globals.animes[0].links.map(link => link.title), [
+    '【bilibili1】 第23话 预告成真',
+    '【bilibili1】 第24话 预告片风波',
+    '【bilibili1】 来自杀手的预告',
+  ]);
+});
+
+test('parseDmSegConfig 对截断或畸形 protobuf 安全返回而不死循环', () => {
+  assert.deepEqual(parseDmSegConfig(new Uint8Array([0x22, 0x64, 0x08, 0x01])), { pageSize: 1, total: 0 });
+  assert.deepEqual(parseDmSegConfig(new Uint8Array([0x22, 0x04, 0x08, 0x80, 0x80, 0x80])), { pageSize: 0, total: 0 });
+  assert.deepEqual(parseDmSegConfig(new Uint8Array([0x22, 0x06, 0x08, 0x96, 0x01, 0x10, 0x05])), { pageSize: 150, total: 5 });
+});
+
+test('BilibiliSource 未登录 nav(code=-101) 仍用 wbi_img 真实密钥而非旧 fallback', async () => {
+  Globals.init({});
+  BilibiliSource.WBI_MIXIN_KEY_CACHE = { key: null, timestamp: 0 };
+  const source = new BilibiliSource();
+  const imgKey = '7cd084941338484aae1ad9425b84077c';
+  const subKey = '4932caff0ff746eab6f01bf08b70ac45';
+  const expected = BilibiliSource.WBI_MIXIN_KEY_TABLE
+    .map(i => (imgKey + subKey)[i]).join('').substring(0, 32);
+
+  const mixinKey = await withMockFetch(async (url) => {
+    assert.ok(String(url).includes('/x/web-interface/nav'), `不应请求其它接口: ${url}`);
+    return mockJsonResponse({
+      code: -101,
+      message: '账号未登录',
+      data: {
+        isLogin: false,
+        wbi_img: {
+          img_url: `https://i0.hdslb.com/bfs/wbi/${imgKey}.png`,
+          sub_url: `https://i0.hdslb.com/bfs/wbi/${subKey}.png`,
+        },
+      },
+    }, String(url));
+  }, () => source._getWbiMixinKey());
+
+  assert.equal(mixinKey, expected);
+  assert.notEqual(mixinKey, 'dba4a5925b345b4598b7452c75070bca');
+  assert.equal(BilibiliSource.WBI_MIXIN_KEY_CACHE.key, expected);
 });
